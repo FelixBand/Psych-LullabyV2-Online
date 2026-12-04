@@ -29,7 +29,7 @@ function onCreate()
 	makeLuaSprite('misdreavousShadow', dir .. '/characters/misdreavousEye', charPositions[1] + 90, charPositions[2] - 265)
 	setScrollFactor('misdreavousShadow', 0.98, 0.98)
 	setProperty('misdreavousShadow.alpha', 0.001)
-	setProperty('misdreavousShadow.color', 0xFFFF0000);
+	setProperty('misdreavousShadow.color', '000000');
 	addLuaSprite('misdreavousShadow')
 
 	makeAnimatedLuaSprite('jiggles', dir .. '/characters/Purinsoulstare', 1275, 1090)
@@ -42,7 +42,7 @@ function onCreate()
 	scaleObject('audinosShadow', 0.7, 0.7)
 	setScrollFactor('audinosShadow', 0.98, 0.98)
 	setProperty('audinosShadow.alpha', 0.001)
-	setProperty('audinosShadow.color', 0xFFFF0000);
+	setProperty('audinosShadow.color', '000000');
 	addLuaSprite('audinosShadow')
 
 	makeAnimatedLuaSprite('cuboneShadow', dir .. '/characters/CUBONE ALT', charPositions[1] + 225, charPositions[2] + 95)
@@ -50,27 +50,27 @@ function onCreate()
 	scaleObject('cuboneShadow', 0.6, 0.6)
 	setScrollFactor('cuboneShadow', 0.98, 0.98)
 	setProperty('cuboneShadow.alpha', 0.001)
-	setProperty('cuboneShadow.color', 0xFFFF0000);
+	setProperty('cuboneShadow.color', '000000');
 	addLuaSprite('cuboneShadow')
 
 	makeLuaSprite('charmanderShadow', dir .. '/characters/charmanderEyes', charPositions[1] + 475, charPositions[2] + 50)
 	scaleObject('charmanderShadow', 0.7, 0.7)
 	setScrollFactor('charmanderShadow', 0.98, 0.98)
 	setProperty('charmanderShadow.alpha', 0.001)
-	setProperty('charmanderShadow.color', 0xFFFF0000);
+	setProperty('charmanderShadow.color', '000000');
 	addLuaSprite('charmanderShadow')
 
 	makeLuaSprite('duskullShadow', dir .. '/characters/duskullEye', charPositions[1] + 625, charPositions[2] - 250)
 	setScrollFactor('duskullShadow', 0.98, 0.98)
 	setProperty('duskullShadow.alpha', 0.001)
-	setProperty('duskullShadow.color', 0xFFFF0000);
+	setProperty('duskullShadow.color', '000000');
 	addLuaSprite('duskullShadow')
 
 	makeLuaSprite('chanseyShadow', dir .. '/characters/chanseyEyes', charPositions[1] + 575, charPositions[2] - 120)
 	scaleObject('chanseyShadow', 0.9, 0.9)
 	setScrollFactor('chanseyShadow', 0.98, 0.98)
 	setProperty('chanseyShadow.alpha', 0.001)
-	setProperty('chanseyShadow.color', 0xFFFF0000);
+	setProperty('chanseyShadow.color', '000000');
 
 	-- characters
 
