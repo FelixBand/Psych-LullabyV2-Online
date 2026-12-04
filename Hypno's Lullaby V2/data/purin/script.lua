@@ -119,12 +119,12 @@ function onEvent(name, value1, value2)
 		setProperty('staticbg.visible', true)
 		doTweenAlpha('camHUDOut', 'camHUD', 0, 0.5, 'linear')
 
-		setProperty('misdreavousShadow.color', 0xFFFF0000);
-		setProperty('cuboneShadow.color', 0xFFFF0000);
-		setProperty('audinosShadow.color', 0xFFFF0000);
-		setProperty('duskullShadow.color', 0xFFFF0000);
-		setProperty('chanseyShadow.color', 0xFFFF0000);
-		setProperty('charmanderShadow.color', 0xFFFF0000);
+		setProperty('misdreavousShadow.color', '000000');
+		setProperty('cuboneShadow.color', '000000');
+		setProperty('audinosShadow.color', '000000');
+		setProperty('duskullShadow.color', '000000');
+		setProperty('chanseyShadow.color', '000000');
+		setProperty('charmanderShadow.color', '000000');
 	end
 end
 
