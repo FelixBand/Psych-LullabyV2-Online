@@ -94,7 +94,9 @@ botplayQuotes = {
 local quotes = botplayQuotes[string.lower(songName)]
 
 function onCreatePost()
-    setBotplaySubtext(quotes[getRandomInt(1, #quotes)])
+    if botPlay then
+        setBotplaySubtext(quotes[getRandomInt(1, #quotes)])
+    end
 end
 
 function setBotplaySubtext(subText)
