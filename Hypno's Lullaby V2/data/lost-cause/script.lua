@@ -1,7 +1,7 @@
 local pressedRetry = false
 
 function onCreate()
-    setProperty('dad.alpha', 0.0001)
+    setProperty('dadGroup.alpha', 0.0001)
     addCharacterToList('abomination-hypno', 'dad')
 
     makeLuaSprite('bfded', 'characters/bf/dead_ass_bitch_LMAOOOO', -55, 1273)
@@ -91,12 +91,12 @@ function onStepHit()
         end
         triggerEvent('Change Character', 'dad', 'abomination-hypno')
         removeLuaSprite('hypnoEntrance', true)
-        setProperty('dad.alpha', 1)
+        setProperty('dadGroup.alpha', 1)
         doTweenAlpha('hudIn', 'camHUD', 1, 0.25, 'linear')
     elseif curStep == 2128 then
         setProperty('ending.alpha', 1)
         playAnim('ending', 'end', true)
-        setProperty('dad.alpha', 0)
+        setProperty('dadGroup.alpha', 0)
     end
 end
 
