@@ -1,3 +1,73 @@
+-- ===== Psych Online replay support (Lullaby) ===============================================================================
+-- Replays only store the note keys (+ shift/ctrl/alt/space). While recording, this script adds its own entries to the
+-- replay's input list: [songPosition, "LR:<KIND>:<payload>", 0]. The replay player skips ids it doesn't know, and on
+-- playback this script reads them back, so a replay shows what was really recorded instead of re-rolling the mechanic.
+-- If a leaderboard upload ever gets rejected because of those entries, set LR_RECORD to false.
+local LR_RECORD = true
+local lrOnline = type(_G.playsAsBF) == 'function'      -- Psych Online only
+local lrReplaying = false
+local lrHasData = false                                 -- the replay was recorded with this script (has its INIT marker)
+local lrEvents = {}                                     -- { {t = ms, kind = 'XX_KEY', payload = '...'}, ... } in recorded order
+
+local function lrRecord(t, kind, payload)
+    if not (LR_RECORD and lrOnline) or lrReplaying then return end
+    setVar('lrPayload', 'LR:' .. kind .. ':' .. tostring(payload))
+    runHaxeCode('if (game.replayRecorder != null) game.replayRecorder.data.inputs.push([' ..
+        string.format('%.3f', t) .. ', game.variables.get("lrPayload"), 0]);')
+end
+
+-- the ReplayPlayer is created after onCreate but before onCreatePost, so call this from onCreatePost
+local lrReady, lrStarted = false, false
+local function lrLoad(initKind)
+    if not lrOnline then return end
+    lrEvents = {}
+    lrHasData = false
+    -- runHaxeCode's return value isn't reliable across builds, so the results go through game.variables (getVar)
+    setVar('lrIsReplay', false)
+    setVar('lrRows', '')
+    setVar('lrReady', false)
+    runHaxeCode([[
+        var rows = [];
+        if (game.replayPlayer != null) {
+            game.variables.set('lrIsReplay', true);
+            for (e in game.replayPlayer.data.inputs) {
+                var id:String = Std.string(e[1]);
+                if (StringTools.startsWith(id, 'LR:')) rows.push(Std.string(e[0]) + '|' + id);
+            }
+        }
+        game.variables.set('lrReady', game.replayPlayer != null || game.replayRecorder != null);
+        game.variables.set('lrRows', rows.join('\n'));
+    ]])
+    lrReplaying = getVar('lrIsReplay') == true
+    lrReady = getVar('lrReady') == true
+    if not lrReplaying then return end
+    local s = getVar('lrRows')
+    for row in string.gmatch(type(s) == 'string' and s or '', '[^\n]+') do
+        local t, kind, payload = string.match(row, '^([^|]+)|LR:([%w_]+):(.*)$')
+        if t then
+            if kind == initKind then
+                lrHasData = true
+                lrEvents.init = payload
+            else
+                table.insert(lrEvents, { t = tonumber(t), kind = kind, payload = payload })
+            end
+        end
+    end
+    debugPrint('[Lullaby replay] ' .. initKind .. ': ' .. #lrEvents .. ' recorded mechanic events found')
+end
+-- ============================================================================================================================
+
+-- Loads the recording (replay) or writes the INIT marker (recording). Safe to call from onCreate AND onCreatePost: scripts added
+-- mid-song with addLuaScript never get onCreatePost, and in onCreate of an early script the replay player doesn't exist yet.
+local function lrStart(initKind, build)
+    if lrStarted then return end
+    lrLoad(initKind)
+    if not lrReady then return end
+    lrStarted = true
+    lrRecord(getSongPosition(), initKind, 1)
+    if lrReplaying and lrHasData and build then build() end
+end
+
 local painSplitChance = 0.1
 local painSplitCooldown = 30
 local inCutscene = false
@@ -8,13 +78,176 @@ local coldness = 0
 local coldnessRate = 0
 local warmingCharges = 10
 local warmingCooldown = false
+local warmReadyAt = 0      -- song position (ms) when SPACE works again; replaces relying only on the 1s timer
 local frostbiteActive = false
 local frostbiteEnded = false
 local typhlosionDead = false
 local pussyMode = false
 local pressedRetry = false
 
+-- ===== Typhlosion sync (Psych Online) ======================================================================================
+-- Every player on the BF side runs their OWN freezing meter + Typhlosion (SPACE warms you up). Each of them broadcasts
+-- "coldness|charges|event|name" (the server adds the sender's ID). Everybody else (the other BF players AND the
+-- opponent side) draws one extra Typhlosion + a mini freezing meter per remote player, so the opponent can watch the
+-- coldness of every player. Whatever a client receives is also written into its replay (FB_R), so a replay shows the
+-- other players' Typhlosions too. SPACE presses (FB_WARM) and Pain Splits (FB_PS) are recorded as well.
+local TY_STEP_X = 230         -- every extra Typhlosion is placed this many px to the right of the previous one (tweak to taste)
+local FROST_DEBUG = true      -- small "sent / received" counter in the corner while in a room. Set to false once it works
+local SEND_EVERY_STEPS = 8    -- how often the coldness is broadcast (it is also sent right away on every warm up)
+local remotes, remoteOrder = {}, {}   -- sid -> {i, cold, charges, dead}, and the sids in order of appearance
+local replayPussy, replayBF = nil, nil
+local lrWarms, lrWarmIdx = {}, 1
+local lrSplits, lrSplitIdx = {}, 1
+local lrRemoteRows, lrRemoteIdx = {}, 1
+
+local function isBF()
+    if lrReplaying and lrHasData and replayBF ~= nil then return replayBF end
+    return playsAsBF()
+end
+
+local function lrBuildFrost()
+    for _, e in ipairs(lrEvents) do
+        if e.kind == 'FB_WARM' then table.insert(lrWarms, e.t)
+        elseif e.kind == 'FB_PS' then table.insert(lrSplits, e.t)
+        elseif e.kind == 'FB_R' then table.insert(lrRemoteRows, { t = e.t, payload = e.payload })
+        elseif e.kind == 'FB_CFG' then
+            local pu, bf = string.match(e.payload, '^(%d),(%d)$')
+            replayPussy, replayBF = pu == '1', bf == '1'
+        end
+    end
+end
+
+local function inRoom()
+    return lrOnline and type(_G.isRoomConnected) == 'function' and isRoomConnected()
+end
+
+local dbgSent, dbgRecv, dbgOwn, dbgBad = 0, 0, 0, 0
+local dbgMade = false
+local function updateDebug()
+    if not FROST_DEBUG or not inRoom() then return end
+    local players = 0
+    pcall(function() players = #listPlayers() end)
+    local txt = string.format('Typhlosion sync  sent: %d  received: %d (own echo: %d, unreadable: %d)  players: %d  side: %s',
+        dbgSent, dbgRecv, dbgOwn, dbgBad, players, playsAsBF() and 'BF' or 'DAD')
+    if dbgMade then
+        setTextString('frostDebug', txt)
+    else
+        dbgMade = true
+        makeLuaText('frostDebug', txt, 900, 10, 695)
+        setTextSize('frostDebug', 14)
+        setTextColor('frostDebug', 'AAD6FF')
+        setTextBorder('frostDebug', 1, '000000')
+        setTextAlignment('frostDebug', 'left')
+        setObjectCamera('frostDebug', 'other')
+        addLuaText('frostDebug')
+    end
+end
+
+local function broadcastFrost(ev)
+    if lrReplaying or pussyMode or not inRoom() or not playsAsBF() then return end
+    local name = 'player'
+    local ok, n = pcall(function() return getPlayerSelf().name end)
+    if ok and n then name = tostring(n):gsub('|', '/') end
+    dbgSent = dbgSent + 1
+    updateDebug()
+    sendFrostRaw(string.format('%.1f', coldness) .. '|' .. warmingCharges .. '|' .. ev .. '|' .. name)
+end
+
+local remoteColors = { 'FFB27A', '9CFFB2', 'D39CFF', 'FF9CC8', 'FFF59C' }
+
+local function ensureRemote(sid, name)
+    local r = remotes[sid]
+    if r then return r end
+    local i = #remoteOrder + 1
+    -- the opponent side has no Typhlosion of its own: the first BF player drives the normal one, the rest get extra ones
+    local spr = (not isBF() and i == 1) and 'typhlosion' or ('rfTy' .. i)
+    r = { i = i, cold = 0, charges = 10, dead = false, name = name, spr = spr }
+    remotes[sid] = r
+    remoteOrder[i] = sid
+
+    local slot = (isBF() and 1 or 0) + (i - 1)          -- the first Typhlosion/meter slot belongs to the local player (BF side)
+    local barX = 110 + 34 * slot - (isBF() and 0 or 65)
+    local color = remoteColors[((i - 1) % #remoteColors) + 1]
+
+    makeLuaSprite('rfBG' .. i, '', barX, 185)
+    makeGraphic('rfBG' .. i, 10, 325, '133551')
+    setObjectCamera('rfBG' .. i, 'hud')
+    addLuaSprite('rfBG' .. i)
+
+    makeLuaSprite('rfBar' .. i, '', barX, 185)
+    makeGraphic('rfBar' .. i, 10, 325, 'AAD6FF')
+    setObjectCamera('rfBar' .. i, 'hud')
+    addLuaSprite('rfBar' .. i)
+    setProperty('rfBar' .. i .. '.visible', false)
+
+    makeLuaText('rfName' .. i, tostring(name or ('P' .. i)), 120, barX - 8, 515)
+    setTextSize('rfName' .. i, 14)
+    setTextColor('rfName' .. i, color)
+    setTextAlignment('rfName' .. i, 'left')
+    setObjectCamera('rfName' .. i, 'hud')
+    addLuaText('rfName' .. i)
+
+    if spr ~= 'typhlosion' then
+        makeAnimatedLuaSprite(spr, 'characters/gold/TYPHLOSION_MECHANIC', 150 + TY_STEP_X * slot, 990)
+        addAnimationByPrefix(spr, 'idle', 'TYPHLOSION MECHANIC', 24, false)
+        addAnimationByPrefix(spr, 'fire', 'TYPHLOSION ROAR', 24, false)
+        if isBF() then   -- BF players: everybody else's Typhlosion is slightly darkened. Dad side: all look normal
+            setProperty(spr .. '.color', getColorFromHex('585858'))
+        end
+        setObjectOrder(spr, getObjectOrder('boyfriendGroup') + 1)
+        addLuaSprite(spr)
+        playAnim(spr, 'idle', true)
+    end
+    return r
+end
+
+-- payload: sid|coldness|charges|event|name (event: T = tick, W = warmed up, E = frostbite ended)
+local function applyRemote(payload, fromNetwork)
+    local sid, cold, charges, ev, name = string.match(payload, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$')
+    if fromNetwork then
+        if not sid then dbgBad = dbgBad + 1 updateDebug() return end
+        if sid == getPlayerSelfSID() then dbgOwn = dbgOwn + 1 updateDebug() return end   -- the server echoed our own message back
+        dbgRecv = dbgRecv + 1
+        updateDebug()
+    end
+    if not sid then return end
+    if fromNetwork then lrRecord(getSongPosition(), 'FB_R', payload) end   -- recorded so a replay can show them too
+
+    local r = ensureRemote(sid, name)
+    local i = r.i
+    r.cold, r.charges = tonumber(cold) or 0, tonumber(charges) or 10
+    if ev == 'E' then r.cold = 0 end
+
+    local h = math.max(1, 325 * (r.cold / 100))
+    setGraphicSize('rfBar' .. i, 10, h)
+    setProperty('rfBar' .. i .. '.y', 185 + 325 - getProperty('rfBar' .. i .. '.height'))
+    setProperty('rfBar' .. i .. '.visible', r.cold > 0)
+    setTextString('rfName' .. i, tostring(name) .. '  ' .. math.max(0, math.floor(r.charges)) .. '/10')
+
+    if ev == 'W' then
+        playAnim(r.spr, 'fire', true)
+        local hear = not isBF()   -- the opponent side hears the BF players' Typhlosions (BF players only hear their own)
+        if hear then playSound('TyphlosionUse', 0.5) end
+        if r.charges <= 0 and not r.dead then
+            r.dead = true
+            if hear then playSound('TyphlosionDeath', 1) end
+            doTweenY('rfDeath' .. i, r.spr, getProperty(r.spr .. '.y') + 500, 1.5, 'quadInOut')
+        end
+    end
+end
+-- ===========================================================================================================================
+
 function onCreate()
+    if lrOnline then
+        addHaxeLibrary('GameClient', 'online')
+        runHaxeCode([[
+            createCallback('sendFrostRaw', function(payload:String) {
+                if (GameClient.isConnected()) {
+                    GameClient.send('charPlay', ['LRFROST|' + payload, false]);
+                }
+            });
+        ]])
+    end
     pussyMode = getModSetting('mechanics') == 'Pussy'
 
     makeLuaSprite('thermometerBarBG', '', 45, 185)
@@ -107,9 +340,32 @@ function onCreate()
     addLuaSprite('goldDies')
 end
 
+-- Transport: sendMessage('custom') never arrived on the live server (sent: N / received: 0), so the data rides on the built-in
+-- "charPlay" message instead. The server relays it to the other players together with the SENDER'S ID, and we swallow it
+-- (Function_Stop) so the game doesn't try to play a non-existent animation on their character.
+local FROST_PREFIX = 'LRFROST|'
+function onMessageCharPlay(sid, message)
+    local first = type(message) == 'table' and (message[1] or message[0]) or nil
+    if type(first) ~= 'string' or string.sub(first, 1, #FROST_PREFIX) ~= FROST_PREFIX then
+        return Function_Continue
+    end
+    if not lrReplaying then
+        applyRemote(tostring(sid) .. '|' .. string.sub(first, #FROST_PREFIX + 1), true)
+    end
+    return Function_Stop
+end
+
 function onBeatHit()
     if curBeat % 2 == 0 and getProperty('typhlosion.animation.curAnim.finished') then
         playAnim('typhlosion', 'idle', true)
+    end
+    if curBeat % 2 == 0 then
+        for i = 1, #remoteOrder do
+            local spr = remotes[remoteOrder[i]].spr
+            if spr ~= 'typhlosion' and getProperty(spr .. '.animation.curAnim.finished') then
+                playAnim(spr, 'idle', true)
+            end
+        end
     end
     if curBeat % 2 == 0 then
         if not inCutscene and getProperty('freakachu.animation.curAnim.name') == 'painsplit' and getProperty('freakachu.animation.curAnim.finished') or getProperty('freakachu.animation.curAnim.name') == 'idle' then
@@ -120,7 +376,18 @@ function onBeatHit()
         painSplitChance = painSplitChance + 0.1
         painSplitCooldown = painSplitCooldown - 1
     end
-    if curBeat > 175 and not inCutscene and painSplitCooldown <= 0 and getProperty('health') >= 1.25 and getRandomInt(1,2) == 1 then
+    local doSplit = false
+    if lrReplaying then
+        -- replay: the recorded Pain Splits happen at the recorded beats instead of being re-rolled
+        if lrHasData and lrSplitIdx <= #lrSplits and lrSplits[lrSplitIdx] <= getSongPosition() + 50 then
+            lrSplitIdx = lrSplitIdx + 1
+            doSplit = true
+        end
+    elseif curBeat > 175 and not inCutscene and painSplitCooldown <= 0 and getProperty('health') >= 1.25 and getRandomInt(1,2) == 1 then
+        doSplit = true
+        lrRecord(getSongPosition(), 'FB_PS', 1)
+    end
+    if doSplit then
         painSplitChance = 0.5
         painSplitCooldown = 30
 
@@ -132,6 +399,19 @@ function onBeatHit()
 end
 
 function onCreatePost()
+    lrStart('FB_INIT', lrBuildFrost)
+    updateDebug()
+    if lrReplaying and lrHasData then
+        -- a replay shows what the recorded player had, whatever the viewer's own settings are
+        if replayPussy ~= nil then pussyMode = replayPussy end
+        local show = not pussyMode and replayBF
+        setProperty('thermometerBarBG.visible', show)
+        setProperty('thermometer.visible', show)
+        setProperty('typhlosionThermometer.visible', show)
+    elseif not lrReplaying then
+        lrRecord(getSongPosition(), 'FB_CFG', (pussyMode and '1' or '0') .. ',' .. (playsAsBF() and '1' or '0'))
+    end
+
     removeLuaScript('scripts/camFollow')
 
     if shadersEnabled then
@@ -172,6 +452,13 @@ local followchars = true
 
 local timeValue = nil
 function onUpdate(elapsed)
+    -- replay: the other players' Typhlosions/meters, as this client received them while recording
+    if lrReplaying and lrHasData then
+        while lrRemoteIdx <= #lrRemoteRows and lrRemoteRows[lrRemoteIdx].t <= getSongPosition() do
+            applyRemote(lrRemoteRows[lrRemoteIdx].payload, false)
+            lrRemoteIdx = lrRemoteIdx + 1
+        end
+    end
     --debugPrint(coldness)
     if followchars then
         xx2 = 700 + (580 - 700) * (getProperty('defaultCamZoom') - 0.8) / 0.2
@@ -211,14 +498,22 @@ function onUpdate(elapsed)
     end
 
     if not pussyMode and frostbiteActive and not frostbiteEnded then
-        if keyJustPressed('space') and warmingCharges > 0 and not warmingCooldown and not botPlay then
+        if lrReplaying then
+            -- replay: SPACE does nothing, the recorded warm ups happen at their recorded times
+            while lrHasData and lrWarmIdx <= #lrWarms and lrWarms[lrWarmIdx] <= getSongPosition() do
+                lrWarmIdx = lrWarmIdx + 1
+                if warmingCharges > 0 then
+                    warmUp()
+                    doTweenAlpha('hideFrostbiteGuide', 'frostbiteGuide', 0.0001, 0.5, 'cubeInOut')
+                end
+            end
+        elseif keyJustPressed('space') and warmingCharges > 0 and getSongPosition() >= warmReadyAt and not botPlay then
             warmUp()
             doTweenAlpha('hideFrostbiteGuide', 'frostbiteGuide', 0.0001, 0.5, 'cubeInOut')
         end
-        if getHealth() <= 0 then
-            frostbiteEnded = true
-        end
-        if not frostbiteEnded and not inCutscene and getProperty('camHUD.alpha') == 1 then
+        -- (this used to set frostbiteEnded = true whenever health hit 0. In Psych Online you can't die, so the mechanic just
+        -- stayed switched off for the rest of the song: bar frozen, SPACE dead. Now it only stops draining at 0 health.)
+        if not inCutscene and getProperty('camHUD.alpha') == 1 and getHealth() > 0 then
             addHealth(-((coldness / 100) * 0.0025) * (elapsed * 120))
         end
         setGraphicSize('thermometerBar', 15, 325 * (coldness / 100))
@@ -232,7 +527,7 @@ function onUpdate(elapsed)
             playAnim('thermometer', 'stage3', true)
         end
         if coldness > 35 and getProperty('frostbiteGuide.alpha') <= 0.0001 then
-            if botPlay then
+            if botPlay and not lrReplaying then
                 warmUp()
             else
                 doTweenAlpha('showFrostbiteGuide', 'frostbiteGuide', 1, 0.5, 'cubeInOut')
@@ -251,7 +546,7 @@ local intensity = 0.75
 
 function onEvent(name, value1, value2)
     if name == 'Start Freeze' or name == 'StartFreeze' then
-        if not pussyMode and playsAsBF() then
+        if not pussyMode and isBF() then
             frostbiteActive = true
             frostbiteEnded = false
             coldnessRate = 0.01
@@ -263,6 +558,7 @@ function onEvent(name, value1, value2)
         coldnessRate = 0
         warmingCharges = -1
         setProperty('thermometerBar.visible', false)
+        broadcastFrost('E')
         if shadersEnabled then
             setProperty('snowfallController.x', 0)
             setProperty('snowfallController.y', 0)
@@ -379,6 +675,9 @@ function onStepHit()
     if not pussyMode and frostbiteActive and not frostbiteEnded and curStep % 4 == 0 then
         coldness = math.min(100, coldness + coldnessRate * 100)
     end
+    if curStep % SEND_EVERY_STEPS == 0 and not frostbiteEnded then
+        broadcastFrost('T')
+    end
     if curStep == 695 then
         setProperty('dad.visible', true)
     end
@@ -408,8 +707,10 @@ function warmUp()
         return
     end
 
+    lrRecord(getSongPosition(), 'FB_WARM', 1)
     warmingCharges = warmingCharges - 1
     warmingCooldown = true
+    warmReadyAt = getSongPosition() + 1000
     playSound('TyphlosionUse', 0.5)
     playAnim('typhlosion', 'fire', true)
     coldness = math.max(0, coldness - (20 + (warmingCharges * 0.075 * 35)))
@@ -422,6 +723,7 @@ function warmUp()
         doTweenY('typhlosionDeath', 'typhlosion', getProperty('typhlosion.y') + 500, 1.5, 'quadInOut')
     end
     runTimer('warmingCooldown', 1, 1)
+    broadcastFrost('W')
 end
 
 function onGameOver()

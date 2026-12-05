@@ -1,3 +1,73 @@
+-- ===== Psych Online replay support (Lullaby) ===============================================================================
+-- Replays only store the note keys (+ shift/ctrl/alt/space). While recording, this script adds its own entries to the
+-- replay's input list: [songPosition, "LR:<KIND>:<payload>", 0]. The replay player skips ids it doesn't know, and on
+-- playback this script reads them back, so a replay shows what was really recorded instead of re-rolling the mechanic.
+-- If a leaderboard upload ever gets rejected because of those entries, set LR_RECORD to false.
+local LR_RECORD = true
+local lrOnline = type(_G.playsAsBF) == 'function'      -- Psych Online only
+local lrReplaying = false
+local lrHasData = false                                 -- the replay was recorded with this script (has its INIT marker)
+local lrEvents = {}                                     -- { {t = ms, kind = 'XX_KEY', payload = '...'}, ... } in recorded order
+
+local function lrRecord(t, kind, payload)
+    if not (LR_RECORD and lrOnline) or lrReplaying then return end
+    setVar('lrPayload', 'LR:' .. kind .. ':' .. tostring(payload))
+    runHaxeCode('if (game.replayRecorder != null) game.replayRecorder.data.inputs.push([' ..
+        string.format('%.3f', t) .. ', game.variables.get("lrPayload"), 0]);')
+end
+
+-- the ReplayPlayer is created after onCreate but before onCreatePost, so call this from onCreatePost
+local lrReady, lrStarted = false, false
+local function lrLoad(initKind)
+    if not lrOnline then return end
+    lrEvents = {}
+    lrHasData = false
+    -- runHaxeCode's return value isn't reliable across builds, so the results go through game.variables (getVar)
+    setVar('lrIsReplay', false)
+    setVar('lrRows', '')
+    setVar('lrReady', false)
+    runHaxeCode([[
+        var rows = [];
+        if (game.replayPlayer != null) {
+            game.variables.set('lrIsReplay', true);
+            for (e in game.replayPlayer.data.inputs) {
+                var id:String = Std.string(e[1]);
+                if (StringTools.startsWith(id, 'LR:')) rows.push(Std.string(e[0]) + '|' + id);
+            }
+        }
+        game.variables.set('lrReady', game.replayPlayer != null || game.replayRecorder != null);
+        game.variables.set('lrRows', rows.join('\n'));
+    ]])
+    lrReplaying = getVar('lrIsReplay') == true
+    lrReady = getVar('lrReady') == true
+    if not lrReplaying then return end
+    local s = getVar('lrRows')
+    for row in string.gmatch(type(s) == 'string' and s or '', '[^\n]+') do
+        local t, kind, payload = string.match(row, '^([^|]+)|LR:([%w_]+):(.*)$')
+        if t then
+            if kind == initKind then
+                lrHasData = true
+                lrEvents.init = payload
+            else
+                table.insert(lrEvents, { t = tonumber(t), kind = kind, payload = payload })
+            end
+        end
+    end
+    debugPrint('[Lullaby replay] ' .. initKind .. ': ' .. #lrEvents .. ' recorded mechanic events found')
+end
+-- ============================================================================================================================
+
+-- Loads the recording (replay) or writes the INIT marker (recording). Safe to call from onCreate AND onCreatePost: scripts added
+-- mid-song with addLuaScript never get onCreatePost, and in onCreate of an early script the replay player doesn't exist yet.
+local function lrStart(initKind, build)
+    if lrStarted then return end
+    lrLoad(initKind)
+    if not lrReady then return end
+    lrStarted = true
+    lrRecord(getSongPosition(), initKind, 1)
+    if lrReplaying and lrHasData and build then build() end
+end
+
 strumTimes = {}
 mustPresses = {}
 noteDatas = {}
@@ -19,6 +89,48 @@ local strumShakeDuration = 0.1
 local strumShakeActive = false
 local pressedRetry = false
 
+-- ===== replay of the questionnaire (Psych Online) ==========================================================================
+-- While recording, every UP/DOWN/ENTER press of the text box is stored (AM_NAV / AM_ACCEPT, with the song position). A replay
+-- ignores the viewer's keyboard and presses them again at the same times, so the box plays out exactly like it did live, and a
+-- small overlay (replays only) tells how long the player needed and what they tried.
+local lrNav = {}                 -- { {t = ms, kind = 'U'|'D'|'A'} } in recorded order
+local lrNavIdx = 1
+local amLines = {}               -- overlay log (replay only)
+local lineShownAt = 0
+local questionShownAt = nil
+local questionNo = 0
+local rejects, moves = 0, 0
+
+local function lrBuildAmusia()
+    for _, e in ipairs(lrEvents) do
+        if e.kind == 'AM_NAV' then table.insert(lrNav, { t = e.t, kind = e.payload })
+        elseif e.kind == 'AM_ACCEPT' then table.insert(lrNav, { t = e.t, kind = 'A' }) end
+    end
+end
+
+local function amLog(text)
+    if not (lrReplaying and lrHasData) then return end
+    table.insert(amLines, text)
+    while #amLines > 6 do table.remove(amLines, 1) end
+    setTextString('amusiaReplayInfo', table.concat(amLines, '\n'))
+end
+
+local function seconds(ms) return string.format('%.1fs', ms / 1000) end
+
+function onCreatePost()
+    lrStart('AM_INIT', lrBuildAmusia)
+    if lrReplaying and lrHasData then
+        makeLuaText('amusiaReplayInfo', 'REPLAY - questionnaire', 560, 10, 10)
+        setTextSize('amusiaReplayInfo', 16)
+        setTextColor('amusiaReplayInfo', 'FFFFFF')
+        setTextBorder('amusiaReplayInfo', 1, '000000')
+        setTextAlignment('amusiaReplayInfo', 'left')
+        setObjectCamera('amusiaReplayInfo', 'other')
+        addLuaText('amusiaReplayInfo')
+    end
+end
+-- ===========================================================================================================================
+
 -- botplayQuotes = {'i am unamused', 'do YOU even have a sing?'}
 
 -- function onCreatePost()
@@ -26,6 +138,7 @@ local pressedRetry = false
 -- end
 
 function onCreate()
+	lrStart('AM_INIT', lrBuildAmusia)   -- only does something when the script was added mid-song
 	setProperty('skipCountdown', true)
 	setProperty('cameraSpeed', 100)
 	setProperty('camHUD.alpha', 0.0001)
@@ -257,6 +370,13 @@ function showAmusiaDialogue(text, isQuestion)
 	dialogueActive = true
 	questionActive = isQuestion
 	selectedAnswer = 1
+	lineShownAt = getSongPosition()
+	if isQuestion then
+		questionNo = questionNo + 1
+		questionShownAt = lineShownAt
+		rejects, moves = 0, 0
+		amLog('Question ' .. questionNo .. ' appeared')
+	end
 
 	setTextString('amusiaDialogueText', '')
 	setProperty('amusiaTextBox.visible', true)
@@ -336,6 +456,7 @@ function advanceAmusiaDialogue()
 	-- If the current line is still typing, Enter only
 	-- completes the line. It does NOT advance the dialogue.
 	if dialogueLetter <= #dialogueText then
+		amLog('skipped the typing after ' .. seconds(getSongPosition() - lineShownAt))
 		visibleDialogue = dialogueText
 		dialogueLetter = #dialogueText + 1
 		setTextString('amusiaDialogueText', visibleDialogue)
@@ -346,12 +467,16 @@ function advanceAmusiaDialogue()
 	if questionActive then
 		-- First answer is intentionally rejected.
 		if selectedAnswer == 1 then
+			rejects = rejects + 1
+			amLog('Q' .. questionNo .. ': tried option 1 (rejected x' .. rejects .. ') at ' .. seconds(getSongPosition() - (questionShownAt or 0)))
 			playSound('errorMenu', 0.6)
 			cameraFlash('other', 'red', 0.25, true)
 			return
 		end
 
 		-- Accepted answer.
+		amLog('Q' .. questionNo .. ': chose option 2 after ' .. seconds(getSongPosition() - (questionShownAt or 0)) ..
+			' (' .. rejects .. ' rejection' .. (rejects == 1 and '' or 's') .. ', ' .. moves .. ' selector move' .. (moves == 1 and '' or 's') .. ')')
 		questionActive = false
 		dialogueStage = 2
 
@@ -383,6 +508,7 @@ function advanceAmusiaDialogue()
 	end
 
 	-- Response dialogue.
+	amLog('read "' .. dialogueText:gsub('%s+$', '') .. '" for ' .. seconds(getSongPosition() - lineShownAt))
 	if dialogueStage == 2 then
 		-- There are still response lines left.
 		if responseIndex <= #responseLines then
@@ -438,22 +564,44 @@ function updateAmusiaDialogue(elapsed)
 		setTextString('amusiaDialogueText', visibleDialogue)
 	end
 
+	if lrReplaying and lrHasData then
+		-- replay: the viewer's keyboard does nothing, the recorded presses are replayed at their recorded times
+		while lrNavIdx <= #lrNav and lrNav[lrNavIdx].t <= getSongPosition() do
+			local press = lrNav[lrNavIdx]
+			lrNavIdx = lrNavIdx + 1
+			if press.kind == 'A' then
+				advanceAmusiaDialogue()
+			elseif questionActive then
+				moveAmusiaSelector()
+			end
+			if not dialogueActive then break end
+		end
+		return
+	end
+
 	-- Question selection.
 	if questionActive and (keyJustPressed('up') or keyJustPressed('down')) then
-		selectedAnswer = selectedAnswer == 1 and 2 or 1
-
-		setProperty(
-			'amusiaSelector.y',
-			selectedAnswer == 1 and 540 or 570
-		)
-
-		playSound('scrollMenu', 0.6)
+		lrRecord(getSongPosition(), 'AM_NAV', keyJustPressed('up') and 'U' or 'D')
+		moveAmusiaSelector()
 	end
 
 	-- Advance dialogue.
 	if keyJustPressed('accept') then
+		lrRecord(getSongPosition(), 'AM_ACCEPT', 1)
 		advanceAmusiaDialogue()
 	end
+end
+
+function moveAmusiaSelector()
+	selectedAnswer = selectedAnswer == 1 and 2 or 1
+	moves = moves + 1
+
+	setProperty(
+		'amusiaSelector.y',
+		selectedAnswer == 1 and 540 or 570
+	)
+
+	playSound('scrollMenu', 0.6)
 end
 
 function onTimerCompleted(tag)

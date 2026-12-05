@@ -1,3 +1,73 @@
+-- ===== Psych Online replay support (Lullaby) ===============================================================================
+-- Replays only store the note keys (+ shift/ctrl/alt/space). While recording, this script adds its own entries to the
+-- replay's input list: [songPosition, "LR:<KIND>:<payload>", 0]. The replay player skips ids it doesn't know, and on
+-- playback this script reads them back, so a replay shows what was really recorded instead of re-rolling the mechanic.
+-- If a leaderboard upload ever gets rejected because of those entries, set LR_RECORD to false.
+local LR_RECORD = true
+local lrOnline = type(_G.playsAsBF) == 'function'      -- Psych Online only
+local lrReplaying = false
+local lrHasData = false                                 -- the replay was recorded with this script (has its INIT marker)
+local lrEvents = {}                                     -- { {t = ms, kind = 'XX_KEY', payload = '...'}, ... } in recorded order
+
+local function lrRecord(t, kind, payload)
+    if not (LR_RECORD and lrOnline) or lrReplaying then return end
+    setVar('lrPayload', 'LR:' .. kind .. ':' .. tostring(payload))
+    runHaxeCode('if (game.replayRecorder != null) game.replayRecorder.data.inputs.push([' ..
+        string.format('%.3f', t) .. ', game.variables.get("lrPayload"), 0]);')
+end
+
+-- the ReplayPlayer is created after onCreate but before onCreatePost, so call this from onCreatePost
+local lrReady, lrStarted = false, false
+local function lrLoad(initKind)
+    if not lrOnline then return end
+    lrEvents = {}
+    lrHasData = false
+    -- runHaxeCode's return value isn't reliable across builds, so the results go through game.variables (getVar)
+    setVar('lrIsReplay', false)
+    setVar('lrRows', '')
+    setVar('lrReady', false)
+    runHaxeCode([[
+        var rows = [];
+        if (game.replayPlayer != null) {
+            game.variables.set('lrIsReplay', true);
+            for (e in game.replayPlayer.data.inputs) {
+                var id:String = Std.string(e[1]);
+                if (StringTools.startsWith(id, 'LR:')) rows.push(Std.string(e[0]) + '|' + id);
+            }
+        }
+        game.variables.set('lrReady', game.replayPlayer != null || game.replayRecorder != null);
+        game.variables.set('lrRows', rows.join('\n'));
+    ]])
+    lrReplaying = getVar('lrIsReplay') == true
+    lrReady = getVar('lrReady') == true
+    if not lrReplaying then return end
+    local s = getVar('lrRows')
+    for row in string.gmatch(type(s) == 'string' and s or '', '[^\n]+') do
+        local t, kind, payload = string.match(row, '^([^|]+)|LR:([%w_]+):(.*)$')
+        if t then
+            if kind == initKind then
+                lrHasData = true
+                lrEvents.init = payload
+            else
+                table.insert(lrEvents, { t = tonumber(t), kind = kind, payload = payload })
+            end
+        end
+    end
+    debugPrint('[Lullaby replay] ' .. initKind .. ': ' .. #lrEvents .. ' recorded mechanic events found')
+end
+-- ============================================================================================================================
+
+-- Loads the recording (replay) or writes the INIT marker (recording). Safe to call from onCreate AND onCreatePost: scripts added
+-- mid-song with addLuaScript never get onCreatePost, and in onCreate of an early script the replay player doesn't exist yet.
+local function lrStart(initKind, build)
+    if lrStarted then return end
+    lrLoad(initKind)
+    if not lrReady then return end
+    lrStarted = true
+    lrRecord(getSongPosition(), initKind, 1)
+    if lrReplaying and lrHasData and build then build() end
+end
+
 local hitWindow = 12
 local mechanics = 'Normal'
 
@@ -133,7 +203,23 @@ local function setPendulumOffset()
 	pendOffY = offset[2]
 end
 
+-- replay: the recorded presses (time + whether it was a hit), in order
+local lrPresses, lrPressIdx = {}, 1
+
+local function lrBuildPresses()
+	for _, e in ipairs(lrEvents) do
+		if e.kind == 'PD_PRESS' then
+			table.insert(lrPresses, { t = e.t, hit = e.payload == '1' })
+		end
+	end
+end
+
+function onCreatePost()
+	lrStart('PD_INIT', lrBuildPresses)
+end
+
 function onCreate()
+	lrStart('PD_INIT', lrBuildPresses)   -- only does something when the script was added mid-song
 	mechanics = getModSetting('mechanics')
 	setVar('swingTime', 4)
 
@@ -412,7 +498,24 @@ function onUpdate(elapsed)
 		setProperty('pendulum.y', getProperty('dad.y') + 10 + pendOffY)
 	end
 
-	if pendulumMechanicDisabled or not getPropertyFromClass('flixel.FlxG', 'keys.justPressed.SPACE') or curBeat <= 0 or getVar('pausePendulum') then
+	if pendulumMechanicDisabled or curBeat <= 0 or getVar('pausePendulum') then
+		return
+	end
+
+	if lrReplaying then
+		-- watching a replay: the keyboard does nothing. The recorded presses are replayed at their recorded time with the
+		-- recorded result, so the viewer sees exactly the hits and misses of the original run.
+		if lrHasData then
+			while lrPressIdx <= #lrPresses and lrPresses[lrPressIdx].t <= getSongPosition() do
+				local press = lrPresses[lrPressIdx]
+				lrPressIdx = lrPressIdx + 1
+				resolvePress(press.hit)
+			end
+		end
+		return
+	end
+
+	if not getPropertyFromClass('flixel.FlxG', 'keys.justPressed.SPACE') then
 		return
 	end
 
@@ -422,7 +525,14 @@ function onUpdate(elapsed)
 		angle = angle - (-9)
 	end
 
-	if angle > -hitWindow and angle < hitWindow then
+	local hit = angle > -hitWindow and angle < hitWindow
+	lrRecord(getSongPosition(), 'PD_PRESS', hit and 1 or 0)
+	resolvePress(hit)
+end
+
+-- the effect of one press (a hit or a miss); shared by live play and replays
+function resolvePress(hit)
+	if hit then
 		if hypnoPendulum then
 			setProperty('pendulumTrail.x', getProperty('pendulum.x'))
 			setProperty('pendulumTrail.y', getProperty('pendulum.y'))

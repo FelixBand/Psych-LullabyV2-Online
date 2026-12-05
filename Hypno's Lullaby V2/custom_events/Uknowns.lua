@@ -1,3 +1,73 @@
+-- ===== Psych Online replay support (Lullaby) ===============================================================================
+-- Replays only store the note keys (+ shift/ctrl/alt/space). While recording, this script adds its own entries to the
+-- replay's input list: [songPosition, "LR:<KIND>:<payload>", 0]. The replay player skips ids it doesn't know, and on
+-- playback this script reads them back, so a replay shows what was really recorded instead of re-rolling the mechanic.
+-- If a leaderboard upload ever gets rejected because of those entries, set LR_RECORD to false.
+local LR_RECORD = true
+local lrOnline = type(_G.playsAsBF) == 'function'      -- Psych Online only
+local lrReplaying = false
+local lrHasData = false                                 -- the replay was recorded with this script (has its INIT marker)
+local lrEvents = {}                                     -- { {t = ms, kind = 'XX_KEY', payload = '...'}, ... } in recorded order
+
+local function lrRecord(t, kind, payload)
+    if not (LR_RECORD and lrOnline) or lrReplaying then return end
+    setVar('lrPayload', 'LR:' .. kind .. ':' .. tostring(payload))
+    runHaxeCode('if (game.replayRecorder != null) game.replayRecorder.data.inputs.push([' ..
+        string.format('%.3f', t) .. ', game.variables.get("lrPayload"), 0]);')
+end
+
+-- the ReplayPlayer is created after onCreate but before onCreatePost, so call this from onCreatePost
+local lrReady, lrStarted = false, false
+local function lrLoad(initKind)
+    if not lrOnline then return end
+    lrEvents = {}
+    lrHasData = false
+    -- runHaxeCode's return value isn't reliable across builds, so the results go through game.variables (getVar)
+    setVar('lrIsReplay', false)
+    setVar('lrRows', '')
+    setVar('lrReady', false)
+    runHaxeCode([[
+        var rows = [];
+        if (game.replayPlayer != null) {
+            game.variables.set('lrIsReplay', true);
+            for (e in game.replayPlayer.data.inputs) {
+                var id:String = Std.string(e[1]);
+                if (StringTools.startsWith(id, 'LR:')) rows.push(Std.string(e[0]) + '|' + id);
+            }
+        }
+        game.variables.set('lrReady', game.replayPlayer != null || game.replayRecorder != null);
+        game.variables.set('lrRows', rows.join('\n'));
+    ]])
+    lrReplaying = getVar('lrIsReplay') == true
+    lrReady = getVar('lrReady') == true
+    if not lrReplaying then return end
+    local s = getVar('lrRows')
+    for row in string.gmatch(type(s) == 'string' and s or '', '[^\n]+') do
+        local t, kind, payload = string.match(row, '^([^|]+)|LR:([%w_]+):(.*)$')
+        if t then
+            if kind == initKind then
+                lrHasData = true
+                lrEvents.init = payload
+            else
+                table.insert(lrEvents, { t = tonumber(t), kind = kind, payload = payload })
+            end
+        end
+    end
+    debugPrint('[Lullaby replay] ' .. initKind .. ': ' .. #lrEvents .. ' recorded mechanic events found')
+end
+-- ============================================================================================================================
+
+-- Loads the recording (replay) or writes the INIT marker (recording). Safe to call from onCreate AND onCreatePost: scripts added
+-- mid-song with addLuaScript never get onCreatePost, and in onCreate of an early script the replay player doesn't exist yet.
+local function lrStart(initKind, build)
+    if lrStarted then return end
+    lrLoad(initKind)
+    if not lrReady then return end
+    lrStarted = true
+    lrRecord(getSongPosition(), initKind, 1)
+    if lrReplaying and lrHasData and build then build() end
+end
+
 local AllWordsLists = {}
 
 local mechanics = 'Normal'
@@ -19,8 +89,52 @@ local lastStep = -1
 local difficulty = 'Normal'
 local unknownsOpen = false
 local wasReset = true
+local openedAt = 0
+local openedWord = ''
+
+-- replay: the recorded challenges, in order. Each one = the word, every letter that was typed and how it ended.
+local lrChallenges, lrChallengeIdx, lrCur = nil, 0, nil
+local function lrBuildChallenges()
+	lrChallenges = {}
+	for _, e in ipairs(lrEvents) do
+		if e.kind == 'UK_WORD' then
+			table.insert(lrChallenges, { word = e.payload, keys = {}, keyIdx = 1 })
+		elseif lrChallenges[#lrChallenges] then
+			local c = lrChallenges[#lrChallenges]
+			if e.kind == 'UK_KEY' then table.insert(c.keys, e.t)
+			elseif e.kind == 'UK_END' then c.endT = e.t; c.success = e.payload == '1' end
+		end
+	end
+end
+
+-- tell the other Psych Online players how it went (chat message); does nothing offline / in replays
+local function announceUnown(success, word, seconds)
+	if lrReplaying or not lrOnline or type(_G.isRoomConnected) ~= 'function' or not isRoomConnected() then return end
+	if type(_G.sendChatMessage) ~= 'function' then return end
+	local tag = (difficulty ~= 'Normal' and difficulty ~= '') and (' [' .. difficulty .. ']') or ''
+	if success then
+		sendChatMessage('successfully typed "' .. word .. '"' .. tag .. ' in ' .. string.format('%.1f', seconds) .. 's!')
+	else
+		sendChatMessage('failed to type "' .. word .. '"' .. tag .. '!')
+	end
+end
+
+function onCreatePost()
+	lrStart('UK_INIT', lrBuildChallenges)
+end
 
 function onCreate()
+	lrStart('UK_INIT', lrBuildChallenges)   -- only does something when the script was added mid-song
+	if lrOnline then   -- the online package only exists in Psych Online
+		addHaxeLibrary('GameClient', 'online')
+		runHaxeCode([[
+			createCallback('sendChatMessage', function(message:String) {
+				if (GameClient.isConnected()) {
+					GameClient.send('chat', message);
+				}
+			});
+		]])
+	end
 	precacheImage('Mechanics/line')
 	precacheImage('Mechanics/Unown_Alphabet')
 
@@ -46,7 +160,12 @@ function onCreate()
 end
 
 function onEvent(eventName, value1, value2)
-	if eventName ~= 'Uknowns' or not playsAsBF() or not canOpenUknowns then
+	if eventName ~= 'Uknowns' then
+		return
+	end
+
+	-- a replay shows what the recorded player had: the viewer's own mechanics setting / side don't matter
+	if not (lrReplaying and lrHasData) and (not playsAsBF() or not canOpenUknowns) then
 		return
 	end
 
@@ -95,13 +214,24 @@ function openUknowns()
 		return
 	end
 
+	local recorded = nil
+	if lrReplaying and lrHasData then
+		lrChallengeIdx = lrChallengeIdx + 1
+		recorded = lrChallenges and lrChallenges[lrChallengeIdx] or nil
+		if not recorded then   -- nothing was recorded for this one (the recorded player had the mechanic off)
+			return
+		end
+		lrCur = recorded
+	end
+
 	unknownsOpen = true
 	wasReset = getProperty('canReset')
 	setProperty('canReset', false)
 
-	difficulty = chooseDifficulty()
+	difficulty = recorded and 'Normal' or chooseDifficulty()
 
 	local finalWord = currentWord
+	if recorded then finalWord = recorded.word end
 
 	if finalWord == '' then
 		local words = AllWordsLists[difficulty]
@@ -114,6 +244,9 @@ function openUknowns()
 	end
 
 	currentWord = ''
+	openedAt = getSongPosition()
+	openedWord = string.upper(finalWord)
+	lrRecord(openedAt, 'UK_WORD', openedWord)
 
 	actualWord = stringSplit(string.upper(finalWord), '')
 	actualLetter = 1
@@ -243,6 +376,22 @@ function onUpdate(elapsed)
 		return
 	end
 
+	-- replay: type the recorded letters at their recorded times; the keyboard and the bot are ignored
+	if lrReplaying and lrHasData then
+		local c = lrCur
+		while c and unknownsOpen and c.keyIdx <= #c.keys and c.keys[c.keyIdx] <= getSongPosition() do
+			c.keyIdx = c.keyIdx + 1
+			while actualWord[actualLetter] == ' ' do actualLetter = actualLetter + 1 end
+			correctLetter(actualLetter)
+		end
+		-- how it ended comes from the recording, not from this replay's own timer
+		if c and unknownsOpen and c.endT and c.endT <= getSongPosition() then
+			closeUknowns(c.success)
+			if not c.success then setHealth(-2) end
+		end
+		return
+	end
+
 	if keyboardJustPressed(letter) and letter ~= '?' and letter ~= '!' then
 		correctLetter(actualLetter)
 		return
@@ -267,6 +416,7 @@ function onUpdate(elapsed)
 end
 
 function correctLetter(letter)
+	lrRecord(getSongPosition(), 'UK_KEY', actualWord[letter] or '?')
 	local object = wordObjects[letter]
 
 	if object and object.line and luaSpriteExists(object.line) then
@@ -280,10 +430,14 @@ function correctLetter(letter)
 	end
 end
 
-function closeUknowns()
+function closeUknowns(success)
 	if not unknownsOpen then
 		return
 	end
+
+	if success == nil then success = true end   -- finished the word
+	lrRecord(getSongPosition(), 'UK_END', success and 1 or 0)
+	announceUnown(success, openedWord, (getSongPosition() - openedAt) / 1000)
 
 	cancelTimer('UnknownTimes')
 
@@ -321,8 +475,14 @@ function onTimerCompleted(tag, loops, loopsLeft)
 		return
 	end
 
+	if lrReplaying and lrHasData then
+		-- the recording decides the result; this timer only draws the countdown
+		if loopsLeft > 0 then setTextString('UnknownTimer', tostring(loopsLeft)) end
+		return
+	end
+
 	if loopsLeft == 0 then
-		closeUknowns()
+		closeUknowns(false)
 		setHealth(-2)
 	else
 		setTextString('UnknownTimer', tostring(loopsLeft))
