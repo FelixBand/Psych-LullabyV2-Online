@@ -92,7 +92,7 @@ local pressedRetry = false
 -- coldness of every player. Whatever a client receives is also written into its replay (FB_R), so a replay shows the
 -- other players' Typhlosions too. SPACE presses (FB_WARM) and Pain Splits (FB_PS) are recorded as well.
 local TY_STEP_X = 230         -- every extra Typhlosion is placed this many px to the right of the previous one (tweak to taste)
-local FROST_DEBUG = true      -- small "sent / received" counter in the corner while in a room. Set to false once it works
+local FROST_DEBUG = false      -- small "sent / received" counter in the corner while in a room. Set to false once it works
 local SEND_EVERY_STEPS = 8    -- how often the coldness is broadcast (it is also sent right away on every warm up)
 local remotes, remoteOrder = {}, {}   -- sid -> {i, cold, charges, dead}, and the sids in order of appearance
 local replayPussy, replayBF = nil, nil
